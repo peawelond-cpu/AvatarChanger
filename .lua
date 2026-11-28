@@ -35,7 +35,7 @@ pcall(function()
 end)
 -- ================= KEY SYSTEM =================
 local KEY_VALUE = "PEAWELOND"
-local KEY_LINK = "https://link-hub.net/9449782/Ju1AA3U9jZXF"
+local KEY_LINK = "https://linkvertise.com/9449782/rs8YaMTyYNle"
 local KEY_DURATION = 6 * 60 * 60 -- 6 часов
 local KEY_FOLDER = "R6AvatarChanger"
 local KEY_FILE = KEY_FOLDER .. "/Key.dat"
