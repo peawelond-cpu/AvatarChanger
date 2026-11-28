@@ -630,6 +630,7 @@ activeHairTemplates = {}
 ActiveAppearanceGuardDescription = nil
 ActiveTargetBodyColors = {}
 AppearanceToken = 0
+ActiveTemporaryAvatarModel = nil
 
 function DescriptionHasKorblox(d)
     if not d then return false end
@@ -1877,17 +1878,50 @@ function ReplaceR15BodyFromSourceModel(hum, char, srcModel)
 end
 
 function CreateHumanoidModelFromDescriptionCompat(description, rigType)
-    if not description or not rigType then return nil end
-    local attempts = {
-        function() return Players:CreateHumanoidModelFromDescriptionAsync(description, rigType, Enum.AssetTypeVerification.Default) end,
-        function() return Players:CreateHumanoidModelFromDescription(description, rigType, Enum.AssetTypeVerification.Default) end,
-        function() return Players:CreateHumanoidModelFromDescription(description, rigType) end,
-    }
-    for _, attempt in ipairs(attempts) do
-        local ok, model = pcall(attempt)
-        if ok and model then return model end
+    if not description or not rigType then
+        return nil, "HumanoidDescription or rig type is missing."
     end
-    return nil
+
+    local verification
+    pcall(function()
+        verification = Enum.AssetTypeVerification.Default
+    end)
+
+    local methodNames = {
+        "CreateHumanoidModelFromDescriptionAsync",
+        "CreateHumanoidModelFromDescription",
+    }
+    local errors = {}
+
+    for _, methodName in ipairs(methodNames) do
+        local gotMethod, method = pcall(function()
+            return Players[methodName]
+        end)
+
+        if gotMethod and type(method) == "function" then
+            local callOk, model = false, nil
+            if verification ~= nil then
+                callOk, model = pcall(method, Players, description, rigType, verification)
+            end
+            if not callOk or not model then
+                local retryOk, retryModel = pcall(method, Players, description, rigType)
+                if retryOk and retryModel then
+                    callOk, model = true, retryModel
+                elseif not callOk then
+                    model = retryModel
+                end
+            end
+
+            if callOk and model then
+                return model
+            end
+            table.insert(errors, methodName .. ": " .. tostring(model))
+        else
+            table.insert(errors, methodName .. " is unavailable")
+        end
+    end
+
+    return nil, table.concat(errors, " | ")
 end
 
 function TryVisualSwap(description)
@@ -1896,8 +1930,11 @@ function TryVisualSwap(description)
     if not IsSupportedRig(humanoid) then return false, "Unsupported rig: " .. GetRigName(humanoid) end
 
     local rigType = humanoid.RigType
-    local srcModel = CreateHumanoidModelFromDescriptionCompat(description, rigType)
-    if not srcModel then return false, "Model creation blocked for " .. GetRigName(humanoid) .. "." end
+    local srcModel, createError = CreateHumanoidModelFromDescriptionCompat(description, rigType)
+    if not srcModel then
+        return false, "Model creation blocked for " .. GetRigName(humanoid) .. ": " .. tostring(createError)
+    end
+    ActiveTemporaryAvatarModel = srcModel
     srcModel.Parent = workspace
     pcall(function() srcModel:PivotTo(CFrame.new(0, -9999, 0)) end)
 
@@ -1929,6 +1966,7 @@ function TryVisualSwap(description)
         local bodyOk, count = ReplaceR15BodyFromSourceModel(humanoid, char, srcModel)
         if not bodyOk then
             SafeDestroy(srcModel)
+            if ActiveTemporaryAvatarModel == srcModel then ActiveTemporaryAvatarModel = nil end
             return false, "R15 body replacement incomplete (" .. tostring(count) .. "/15 body parts)."
         end
     end
@@ -2010,8 +2048,91 @@ function TryVisualSwap(description)
     end
     ApplyTargetBodyColors(char, description)
 
-    task.delay(0.2, function() SafeDestroy(srcModel) end)
+    task.delay(0.2, function()
+        SafeDestroy(srcModel)
+        if ActiveTemporaryAvatarModel == srcModel then
+            ActiveTemporaryAvatarModel = nil
+        end
+    end)
     return true, "Applied via " .. GetRigName(humanoid) .. " pipeline."
+end
+
+-- A traceback helper is deliberately defensive because some executors expose
+-- only part of the standard Lua debug library.
+function AvatarApplyTraceback(err)
+    local message = tostring(err)
+    local dbg = debug
+    if dbg and type(dbg.traceback) == "function" then
+        local ok, trace = pcall(dbg.traceback, message, 2)
+        if ok and trace then return tostring(trace) end
+    end
+    return message
+end
+
+-- Catch errors thrown anywhere in the custom appearance pipeline and release
+-- its temporary model instead of returning the unhelpful "loadstring1" error.
+function TryVisualSwapGuarded(description)
+    local ok, result, detail = xpcall(function()
+        return TryVisualSwap(description)
+    end, AvatarApplyTraceback)
+
+    if not ok then
+        if ActiveTemporaryAvatarModel then
+            SafeDestroy(ActiveTemporaryAvatarModel)
+            ActiveTemporaryAvatarModel = nil
+        end
+        return false, "Custom avatar pipeline crashed:\n" .. tostring(result):sub(1, 1400)
+    end
+
+    return result, detail
+end
+
+-- Compatibility fallback for executors/clients where one of the model-building
+-- APIs used by the custom pipeline is unavailable. Roblox applies the same
+-- HumanoidDescription through the Humanoid's supported API instead.
+function ApplyHumanoidDescriptionCompat(humanoid, description)
+    if not humanoid or not description then
+        return false, "Humanoid or HumanoidDescription is missing."
+    end
+
+    local verification
+    pcall(function()
+        verification = Enum.AssetTypeVerification.Default
+    end)
+
+    local methods = {
+        {name = "ApplyDescriptionResetAsync", async = true},
+        {name = "ApplyDescriptionAsync", async = true},
+        {name = "ApplyDescriptionReset", async = false},
+        {name = "ApplyDescription", async = false},
+    }
+    local errors = {}
+
+    for _, entry in ipairs(methods) do
+        local gotMethod, method = pcall(function()
+            return humanoid[entry.name]
+        end)
+
+        if gotMethod and type(method) == "function" then
+            local callOk, callError = false, nil
+
+            if entry.async and verification ~= nil then
+                callOk, callError = pcall(method, humanoid, description, verification)
+            end
+            if not callOk then
+                callOk, callError = pcall(method, humanoid, description)
+            end
+
+            if callOk then
+                return true, "Applied via " .. entry.name .. "."
+            end
+            table.insert(errors, entry.name .. ": " .. tostring(callError))
+        else
+            table.insert(errors, entry.name .. " is unavailable")
+        end
+    end
+
+    return false, table.concat(errors, " | ")
 end
 
 function ApplyAvatar(description)
@@ -2020,9 +2141,39 @@ function ApplyAvatar(description)
     if not char or not humanoid or not IsSupportedRig(humanoid) then
         return false, "Unsupported character rig."
     end
-    local ok, message = TryVisualSwap(description)
-    if ok then StartAppearanceGuard(char, description) end
-    return ok, tostring(message or "Visual swap failed.")
+    if not description then
+        return false, "HumanoidDescription is missing."
+    end
+
+    local ok, message = TryVisualSwapGuarded(description)
+    if ok then
+        pcall(StartAppearanceGuard, char, description)
+        return true, tostring(message or "Avatar applied.")
+    end
+
+    -- If the custom pipeline throws (including a nil function call) or cannot
+    -- build a source model, restore the requested appearance using Roblox APIs.
+    local fallbackOk, fallbackMessage = ApplyHumanoidDescriptionCompat(humanoid, description)
+    if fallbackOk then
+        pcall(function()
+            ActiveTargetBodyColors = ReadBodyColors(nil, description)
+            ApplyTargetBodyColors(char, description)
+            ApplyBodyScales(humanoid, description)
+
+            local hairAccessories = {}
+            for _, child in ipairs(char:GetChildren()) do
+                if child:IsA("Accessory") or child:IsA("Hat") then
+                    table.insert(hairAccessories, child)
+                end
+            end
+            CaptureHairTemplates(hairAccessories)
+        end)
+        pcall(StartAppearanceGuard, char, description)
+        return true, "Applied using Roblox compatibility mode."
+    end
+
+    return false, tostring(message or "Custom avatar pipeline failed.")
+        .. "\nNative fallback failed: " .. tostring(fallbackMessage)
 end
 
 function RemoveFakeKorbloxR6(char)
@@ -2166,8 +2317,12 @@ function ApplySkinWithExtras(description, rig)
     if not description then return false, "No description." end
     AutoKorbloxForSkin = DescriptionHasKorblox(description)
 
-    local okCall, ok, message = pcall(ApplyAvatar, description)
-    if not okCall then return false, "Avatar apply error: " .. tostring(ok) end
+    local okCall, ok, message = xpcall(function()
+        return ApplyAvatar(description)
+    end, AvatarApplyTraceback)
+    if not okCall then
+        return false, "Avatar apply error:\n" .. tostring(ok):sub(1, 1400)
+    end
     if not ok then return false, message end
 
     if rig == "R6" then
