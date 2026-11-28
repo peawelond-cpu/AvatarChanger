@@ -2136,25 +2136,28 @@ function ApplyHumanoidDescriptionCompat(humanoid, description)
 end
 
 function ApplyAvatar(description)
-    CancelAppearanceEnforcement()
-    local char, humanoid = GetCharacter()
-    if not char or not humanoid or not IsSupportedRig(humanoid) then
-        return false, "Unsupported character rig."
-    end
     if not description then
         return false, "HumanoidDescription is missing."
     end
 
-    local ok, message = TryVisualSwapGuarded(description)
-    if ok then
-        pcall(StartAppearanceGuard, char, description)
-        return true, tostring(message or "Avatar applied.")
+    local char, humanoid = GetCharacter()
+    if not char or not humanoid or not IsSupportedRig(humanoid) then
+        return false, "Unsupported character rig."
     end
 
-    -- If the custom pipeline throws (including a nil function call) or cannot
-    -- build a source model, restore the requested appearance using Roblox APIs.
-    local fallbackOk, fallbackMessage = ApplyHumanoidDescriptionCompat(humanoid, description)
-    if fallbackOk then
+    -- Stop any previous appearance enforcement before applying a new avatar.
+    if type(CancelAppearanceEnforcement) == "function" then
+        pcall(CancelAppearanceEnforcement)
+    end
+
+    -- Prefer Roblox's native HumanoidDescription pipeline. This avoids the
+    -- executor-sensitive custom model/weld pipeline that caused nil calls
+    -- during URL-based execution.
+    local nativeCall, nativeOk, nativeMessage = pcall(function()
+        return ApplyHumanoidDescriptionCompat(humanoid, description)
+    end)
+
+    if nativeCall and nativeOk then
         pcall(function()
             ActiveTargetBodyColors = ReadBodyColors(nil, description)
             ApplyTargetBodyColors(char, description)
@@ -2168,12 +2171,35 @@ function ApplyAvatar(description)
             end
             CaptureHairTemplates(hairAccessories)
         end)
-        pcall(StartAppearanceGuard, char, description)
-        return true, "Applied using Roblox compatibility mode."
+
+        pcall(function()
+            if type(StartAppearanceGuard) == "function" then
+                StartAppearanceGuard(char, description)
+            end
+        end)
+
+        return true, "Applied using Roblox native HumanoidDescription API."
     end
 
-    return false, tostring(message or "Custom avatar pipeline failed.")
-        .. "\nNative fallback failed: " .. tostring(fallbackMessage)
+    -- Keep the custom visual pipeline as a fallback for environments where
+    -- Roblox's native description methods are unavailable or blocked.
+    local nativeError = nativeCall and tostring(nativeMessage) or tostring(nativeOk)
+    local visualCall, visualOk, visualMessage = xpcall(function()
+        return TryVisualSwapGuarded(description)
+    end, AvatarApplyTraceback)
+
+    if visualCall and visualOk then
+        pcall(function()
+            if type(StartAppearanceGuard) == "function" then
+                StartAppearanceGuard(char, description)
+            end
+        end)
+        return true, tostring(visualMessage or "Avatar applied.")
+    end
+
+    local visualError = visualCall and tostring(visualMessage) or tostring(visualOk)
+    return false, "Roblox native apply failed: " .. nativeError
+        .. "\nCustom visual fallback failed: " .. visualError
 end
 
 function RemoveFakeKorbloxR6(char)
