@@ -36,7 +36,7 @@ end)
 -- ================= KEY SYSTEM =================
 local KEY_VALUE = "PEAWELOND"
 local KEY_LINK = "https://link-hub.net/9449782/rs8YaMTyYNle"
-local KEY_DURATION = 1222222222222 * 60 * 60 -- 6 часов
+local KEY_DURATION = 6 * 60 * 60 -- 6 часов
 local KEY_FOLDER = "R6AvatarChanger"
 local KEY_FILE = KEY_FOLDER .. "/Key.dat"
 local KEY_GUI_NAME = "R6AvatarChangerKey"
